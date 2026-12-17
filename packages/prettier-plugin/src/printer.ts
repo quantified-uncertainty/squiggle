@@ -5,7 +5,42 @@ import { PatchedASTNode, PrettierUtil, type SquiggleNode } from "./types.js";
 
 const { group, indent, softline, line, hardline, join, ifBreak } = doc.builders;
 
+type Associativity = "left" | "right" | "none";
+
+function unwrapNode(node: SquiggleNode): SquiggleNode {
+  let current = node;
+  while (
+    current.kind === "Block" &&
+    current.statements.length === 0 &&
+    !current.comments &&
+    !(current.result as PatchedASTNode).comments
+  ) {
+    current = current.result;
+  }
+  return current;
+}
+
+function getInfixAssociativity(
+  op: Extract<SquiggleNode, { kind: "InfixCall" }>["op"]
+): Associativity {
+  switch (op) {
+    case "^":
+    case ".^":
+      return "right";
+    case "==":
+    case "!=":
+    case "<=":
+    case "<":
+    case ">=":
+    case ">":
+      return "none";
+    default:
+      return "left";
+  }
+}
+
 function getNodePrecedence(node: SquiggleNode): number {
+  const unwrapped = unwrapNode(node);
   const infixPrecedence = {
     "||": 2,
     "&&": 3,
@@ -28,13 +63,13 @@ function getNodePrecedence(node: SquiggleNode): number {
     ".^": 9,
     "->": 10,
   };
-  switch (node.kind) {
+  switch (unwrapped.kind) {
     case "Ternary":
       return 1;
     case "InfixCall": {
-      const precedence = infixPrecedence[node.op];
+      const precedence = infixPrecedence[unwrapped.op];
       if (precedence === undefined) {
-        throw new Error(`Unknown operator ${node.op}`);
+        throw new Error(`Unknown operator ${unwrapped.op}`);
       }
       return precedence;
     }
@@ -46,11 +81,6 @@ function getNodePrecedence(node: SquiggleNode): number {
     case "BracketLookup":
     case "Call":
       return 13;
-    case "Block":
-      if (node.statements.length === 0) {
-        // will be unwrapped by printer
-        return getNodePrecedence(node.result);
-      }
     default:
       return 100;
   }
@@ -73,9 +103,25 @@ export function createSquigglePrinter(
       ) => {
         const parentPrecedence = getNodePrecedence(parentNode);
         const childPrecedence = getNodePrecedence(childNode);
-        const needParens = rightSide
-          ? childPrecedence <= parentPrecedence // handles 4 / (5 / 6) case
-          : childPrecedence < parentPrecedence;
+        let needParens: boolean;
+        if (parentNode.kind === "InfixCall") {
+          const associativity = getInfixAssociativity(parentNode.op);
+          if (associativity === "none") {
+            needParens = childPrecedence <= parentPrecedence;
+          } else if (associativity === "right") {
+            needParens = rightSide
+              ? childPrecedence < parentPrecedence
+              : childPrecedence <= parentPrecedence;
+          } else {
+            needParens = rightSide
+              ? childPrecedence <= parentPrecedence // handles 4 / (5 / 6) case
+              : childPrecedence < parentPrecedence;
+          }
+        } else {
+          needParens = rightSide
+            ? childPrecedence <= parentPrecedence
+            : childPrecedence < parentPrecedence;
+        }
 
         // TODO - indent
         return needParens ? ["(", doc, ")"] : doc;
@@ -372,15 +418,35 @@ export function createSquigglePrinter(
         }
         case "String":
           return [JSON.stringify(node.value).replaceAll("\\n", "\n")];
-        case "Ternary":
+        case "Ternary": {
+          const wrapIf = (doc: Doc, condition: boolean): Doc =>
+            condition ? ["(", doc, ")"] : doc;
+          const unwrappedCondition = unwrapNode(node.condition);
+          const unwrappedTrue = unwrapNode(node.trueExpression);
+          const unwrappedFalse = unwrapNode(node.falseExpression);
+          const conditionDoc = wrapIf(
+            path.call(print, "condition"),
+            unwrappedCondition.kind === "Ternary"
+          );
+          const trueDoc = wrapIf(
+            path.call(print, "trueExpression"),
+            node.syntax === "C" && unwrappedTrue.kind === "Ternary"
+          );
+          const falseDoc = wrapIf(
+            path.call(print, "falseExpression"),
+            node.syntax === "C" &&
+              unwrappedFalse.kind === "Ternary" &&
+              unwrappedFalse.syntax === "IfThenElse"
+          );
           return [
             node.syntax === "C" ? [] : "if ",
-            path.call(print, "condition"),
+            conditionDoc,
             node.syntax === "C" ? " ? " : " then ",
-            path.call(print, "trueExpression"),
+            trueDoc,
             node.syntax === "C" ? " : " : " else ",
-            path.call(print, "falseExpression"),
+            falseDoc,
           ];
+        }
         case "UnitTypeSignature":
           return typedPath(node).call(print, "body");
         case "InfixUnitType":
